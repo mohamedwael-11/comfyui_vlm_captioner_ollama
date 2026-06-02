@@ -1,0 +1,468 @@
+"""
+ComfyUI VLM Captioner Node Pack
+================================
+Nodes:
+  1. OllamaVLMCaptioner  — sends IMAGE batch to Ollama cloud/local, returns STRING batch
+  2. ApiKeySettings       — saves OLLAMA_API_KEY to .env inside this node folder
+  3. CaptionDebugPrinter — prints captions to console, passes through unchanged
+  4. CaptionSaver        — saves caption batch to JSON on disk
+  5. CaptionLoader       — loads saved captions (plug into cached_captions to skip Ollama)
+"""
+
+import base64
+import json
+import os
+import re
+import time
+from io import BytesIO
+
+import numpy as np
+import requests
+import torch
+
+# ── paths ─────────────────────────────────────────────────────────────────────
+_NODE_DIR = os.path.dirname(os.path.abspath(__file__))   # .../custom_nodes/comfyui_vlm_captioner/
+_ENV_PATH = os.path.join(_NODE_DIR, ".env")
+
+# ── load .env from inside the node folder ────────────────────────────────────
+try:
+    from dotenv import load_dotenv, set_key, dotenv_values
+    _DOTENV_AVAILABLE = True
+    if os.path.exists(_ENV_PATH):
+        load_dotenv(_ENV_PATH)
+        print(f"[VLM Captioner] loaded .env from {_ENV_PATH}")
+    else:
+        print("[VLM Captioner] no .env found — use the ⚙️ API Key Settings node to create one")
+except ImportError:
+    _DOTENV_AVAILABLE = False
+    print("[VLM Captioner] python-dotenv not installed — run: pip install python-dotenv")
+
+
+# ── tensor → base64 PNG list ─────────────────────────────────────────────────
+
+def tensor_to_base64_list(image_tensor: torch.Tensor) -> list:
+    from PIL import Image
+
+    if image_tensor.ndim == 3:
+        image_tensor = image_tensor.unsqueeze(0)
+
+    results = []
+    for i in range(image_tensor.shape[0]):
+        frame_np = (image_tensor[i].cpu().numpy() * 255).clip(0, 255).astype(np.uint8)
+        pil_img  = Image.fromarray(frame_np, mode="RGB")
+        buf      = BytesIO()
+        pil_img.save(buf, format="PNG")
+        results.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
+    return results
+
+
+# ── Ollama /api/chat call ─────────────────────────────────────────────────────
+
+def call_ollama(
+    host, model, system_prompt, user_prompt, image_b64,
+    api_key="", timeout=120, max_retries=3,
+    fallback="a cinematic scene, detailed, high quality",
+) -> str:
+    url     = f"{host.rstrip('/')}/api/chat"
+    headers = {"Content-Type": "application/json"}
+    if api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    messages = []
+    if system_prompt.strip():
+        messages.append({"role": "system", "content": system_prompt.strip()})
+    messages.append({"role": "user", "content": user_prompt.strip(), "images": [image_b64]})
+
+    payload = {"model": model, "messages": messages, "stream": False}
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+            resp.raise_for_status()
+            raw = resp.json().get("message", {}).get("content", "").strip()
+            raw = raw.replace("\n", ", ").replace("  ", " ").strip()
+            raw = re.sub(r"^```[a-z]*,?\s*", "", raw)
+            raw = re.sub(r",?\s*```$", "", raw)
+            return raw.strip() or fallback
+        except requests.RequestException as e:
+            print(f"[VLM Captioner] attempt {attempt}/{max_retries} failed: {e}")
+            if attempt < max_retries:
+                time.sleep(2 * attempt)
+
+    return fallback
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  NODE 1 — ApiKeySettings
+#  Write (or update) OLLAMA_API_KEY in the node folder's .env file
+# ─────────────────────────────────────────────────────────────────────────────
+
+class ApiKeySettings:
+    """
+    One-time setup node. Type your API key, hit Queue — it's saved to
+    .env inside the node folder. Restart ComfyUI and the key loads
+    automatically; you never need this node in your workflow again.
+    """
+
+    CATEGORY      = "VLM Captioner"
+    FUNCTION      = "save_api_key"
+    RETURN_TYPES  = ()          # no outputs — this is a terminal/setup node
+    OUTPUT_NODE   = True
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        # show current saved key (masked) as a hint
+        current = os.getenv("OLLAMA_API_KEY", "")
+        hint    = f"(saved: {current[:6]}...)" if len(current) > 6 else "(not set yet)"
+        return {
+            "required": {
+                "api_key": ("STRING", {
+                    "default":   "",
+                    "multiline": False,
+                }),
+                "host": ("STRING", {
+                    "default":   "https://ollama.com",
+                    "multiline": False,
+                }),
+            },
+            "hidden": {
+                # display-only info label — shows what's currently saved
+                "_current_key_hint": ("STRING", {"default": hint}),
+            },
+        }
+
+    def save_api_key(self, api_key, host):
+        if not _DOTENV_AVAILABLE:
+            print("[API Key Settings] ERROR: python-dotenv not installed. Run: pip install python-dotenv")
+            return {}
+
+        key = api_key.strip()
+        if not key:
+            print("[API Key Settings] no key provided — nothing saved")
+            return {}
+
+        # create .env if it doesn't exist
+        if not os.path.exists(_ENV_PATH):
+            open(_ENV_PATH, "w").close()
+            print(f"[API Key Settings] created {_ENV_PATH}")
+
+        # write/update keys using dotenv's set_key (safe, non-destructive)
+        set_key(_ENV_PATH, "OLLAMA_API_KEY", key)
+        set_key(_ENV_PATH, "OLLAMA_HOST",    host.strip())
+
+        # also update the live environment so the captioner picks it up
+        # immediately without a restart
+        os.environ["OLLAMA_API_KEY"] = key
+        os.environ["OLLAMA_HOST"]    = host.strip()
+
+        print(f"[API Key Settings] saved OLLAMA_API_KEY ({key[:6]}...) → {_ENV_PATH}")
+        print(f"[API Key Settings] saved OLLAMA_HOST ({host}) → {_ENV_PATH}")
+        print("[API Key Settings] key is live now — no restart needed for this session")
+
+        return {}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  NODE 2 — OllamaVLMCaptioner
+# ─────────────────────────────────────────────────────────────────────────────
+
+class OllamaVLMCaptioner:
+    CATEGORY      = "VLM Captioner"
+    FUNCTION      = "caption_frames"
+    RETURN_TYPES  = ("STRING",)
+    RETURN_NAMES  = ("captions",)
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",),
+
+                "host": ("STRING", {
+                    # falls back to OLLAMA_HOST from .env if set
+                    "default":   os.getenv("OLLAMA_HOST", "https://ollama.com"),
+                    "multiline": False,
+                }),
+                "model": ("STRING", {
+                    "default":   "gemma4:31b-cloud",
+                    "multiline": False,
+                }),
+                "api_key": ("STRING", {
+                    # auto-filled from .env — leave blank to use saved key
+                    "default":   os.getenv("OLLAMA_API_KEY", ""),
+                    "multiline": False,
+                }),
+                "system_prompt": ("STRING", {
+                    "default": (
+                        "You are an image captioning assistant. "
+                        "Analyze the image and output a Stable Diffusion prompt. "
+                        "Output only the prompt text, nothing else."
+                    ),
+                    "multiline": True,
+                }),
+                "user_prompt": ("STRING", {
+                    "default":   "Describe this frame as a Stable Diffusion prompt.",
+                    "multiline": True,
+                }),
+                "trigger_word": ("STRING", {
+                    "default":   "",
+                    "multiline": False,
+                }),
+                "timeout_seconds":  ("INT", {"default": 120, "min": 10,  "max": 600}),
+                "max_retries":      ("INT", {"default": 3,   "min": 1,   "max": 10}),
+                "fallback_caption": ("STRING", {
+                    "default":   "a cinematic scene, detailed, high quality",
+                    "multiline": False,
+                }),
+            },
+            "optional": {
+                "cached_captions": ("STRING", {}),
+            },
+        }
+
+    def caption_frames(
+        self, images, host, model, api_key,
+        system_prompt, user_prompt, trigger_word,
+        timeout_seconds, max_retries, fallback_caption,
+        cached_captions=None,
+    ):
+        if cached_captions is not None:
+            if isinstance(cached_captions, list) and len(cached_captions) > 0:
+                print(f"[VLM Captioner] using {len(cached_captions)} cached captions, skipping Ollama")
+                return (cached_captions,)
+
+        # if api_key field left blank, fall back to env var
+        key = api_key.strip() or os.getenv("OLLAMA_API_KEY", "")
+
+        frames_b64 = tensor_to_base64_list(images)
+        total      = len(frames_b64)
+        captions   = []
+
+        print(f"[VLM Captioner] captioning {total} frame(s) → {host}  model={model}")
+
+        for idx, b64 in enumerate(frames_b64):
+            print(f"  [VLM Captioner] frame {idx + 1}/{total} ...", end="\r", flush=True)
+            caption = call_ollama(
+                host=host, model=model,
+                system_prompt=system_prompt, user_prompt=user_prompt,
+                image_b64=b64, api_key=key,
+                timeout=timeout_seconds, max_retries=max_retries,
+                fallback=fallback_caption,
+            )
+            if trigger_word.strip():
+                caption = f"{trigger_word.strip()}, {caption}"
+            captions.append(caption)
+
+        print(f"\n[VLM Captioner] done — {total} captions generated")
+        return (captions,)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  NODE 3 — CaptionDebugPrinter
+# ─────────────────────────────────────────────────────────────────────────────
+
+class CaptionDebugPrinter:
+    CATEGORY      = "VLM Captioner"
+    FUNCTION      = "print_captions"
+    RETURN_TYPES  = ("STRING",)
+    RETURN_NAMES  = ("captions",)
+    OUTPUT_NODE   = True
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "captions":     ("STRING", {}),
+                "show_first_n": ("INT", {"default": 5, "min": 1, "max": 200}),
+            }
+        }
+
+    def print_captions(self, captions, show_first_n):
+        if isinstance(captions, str):
+            captions = [captions]
+        print(f"\n[Caption Debug] {len(captions)} total captions:")
+        for i, c in enumerate(captions[:show_first_n]):
+            print(f"  [{i:03d}] {c[:120]}{'...' if len(c) > 120 else ''}")
+        if len(captions) > show_first_n:
+            print(f"  ... ({len(captions) - show_first_n} more not shown)")
+        return (captions,)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  NODE 4 — CaptionSaver
+# ─────────────────────────────────────────────────────────────────────────────
+
+class CaptionSaver:
+    CATEGORY      = "VLM Captioner"
+    FUNCTION      = "save_captions"
+    RETURN_TYPES  = ("STRING",)
+    RETURN_NAMES  = ("captions",)
+    OUTPUT_NODE   = True
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "captions":  ("STRING", {}),
+                "save_path": ("STRING", {
+                    "default":   "captions/my_video_captions.json",
+                    "multiline": False,
+                }),
+            }
+        }
+
+    def save_captions(self, captions, save_path):
+        if isinstance(captions, str):
+            captions = [captions]
+        folder = os.path.dirname(save_path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        with open(save_path, "w", encoding="utf-8") as f:
+            json.dump(captions, f, ensure_ascii=False, indent=2)
+        print(f"[Caption Saver] saved {len(captions)} captions → {save_path}")
+        return (captions,)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  NODE 5 — CaptionLoader
+# ─────────────────────────────────────────────────────────────────────────────
+
+class CaptionLoader:
+    CATEGORY      = "VLM Captioner"
+    FUNCTION      = "load_captions"
+    RETURN_TYPES  = ("STRING",)
+    RETURN_NAMES  = ("captions",)
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "load_path": ("STRING", {
+                    "default":   "captions/my_video_captions.json",
+                    "multiline": False,
+                }),
+            }
+        }
+
+    def load_captions(self, load_path):
+        with open(load_path, encoding="utf-8") as f:
+            captions = json.load(f)
+        print(f"[Caption Loader] loaded {len(captions)} captions from {load_path}")
+        return (captions,)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  NODE 6 — CaptionBatchUnpack
+#  Converts the Python list of captions into ComfyUI's batch STRING format
+#  so CLIPTextEncode receives one string per frame instead of the whole list.
+# ─────────────────────────────────────────────────────────────────────────────
+
+class CaptionBatchUnpack:
+    """
+    Plug this between OllamaVLMCaptioner and CLIPTextEncode.
+
+    The captioner returns a Python list — ComfyUI doesn't automatically
+    unpack that into per-frame strings for CLIP. This node does that
+    unpacking by returning each caption as a separate output in a way
+    ComfyUI's execution engine understands as a proper string batch.
+    """
+
+    CATEGORY      = "VLM Captioner"
+    FUNCTION      = "unpack"
+    RETURN_TYPES  = ("STRING",)
+    RETURN_NAMES  = ("caption_batch",)
+    # This tells ComfyUI: my output is a batch, iterate over it per frame
+    OUTPUT_IS_LIST = (True,)
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "captions": ("STRING", {"forceInput": True}),
+            }
+        }
+
+    def unpack(self, captions):
+        # normalise — could arrive as a list or a single string
+        if isinstance(captions, str):
+            captions = [captions]
+
+        # flatten any nested lists (safety net)
+        flat = []
+        for c in captions:
+            if isinstance(c, list):
+                flat.extend(c)
+            else:
+                flat.append(str(c))
+
+        print(f"[Caption Unpack] unpacked {len(flat)} captions into batch")
+        # returning a list with OUTPUT_IS_LIST=True tells ComfyUI to treat
+        # each element as one item in the batch — exactly what CLIP needs
+        return (flat,)
+
+
+class ImageBatchUnpack:
+    """
+    Plug between DepthPreprocessor and ControlNetApply (image input).
+    Also use between VHS_LoadVideo and IPAdapter if needed.
+ 
+    DepthPreprocessor → ImageBatchUnpack → ControlNetApply
+    """
+ 
+    CATEGORY       = "VLM Captioner"
+    FUNCTION       = "unpack"
+    RETURN_TYPES   = ("IMAGE",)
+    RETURN_NAMES   = ("image_batch",)
+    OUTPUT_IS_LIST = (True,)
+ 
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"images": ("IMAGE", {"forceInput": True})}}
+ 
+    def unpack(self, images):
+        frames = []
+ 
+        # images could be a single tensor (B,H,W,C) or already a list
+        if isinstance(images, (list, tuple)):
+            items = images
+        else:
+            items = [images]
+ 
+        for item in items:
+            if isinstance(item, torch.Tensor):
+                if item.ndim == 3:
+                    frames.append(item.unsqueeze(0))   # (H,W,C) → (1,H,W,C)
+                elif item.ndim == 4:
+                    for i in range(item.shape[0]):
+                        frames.append(item[i].unsqueeze(0))  # split batch
+            else:
+                frames.append(item)
+ 
+        print(f"[Image Unpack] split into {len(frames)} individual frames")
+        return (frames,)
+ 
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  REGISTRATION
+# ─────────────────────────────────────────────────────────────────────────────
+ 
+NODE_CLASS_MAPPINGS = {
+    "ApiKeySettings":      ApiKeySettings,
+    "OllamaVLMCaptioner":  OllamaVLMCaptioner,
+    "CaptionBatchUnpack":  CaptionBatchUnpack,
+    "ImageBatchUnpack":    ImageBatchUnpack,
+    "CaptionDebugPrinter": CaptionDebugPrinter,
+    "CaptionSaver":        CaptionSaver,
+    "CaptionLoader":       CaptionLoader,
+}
+ 
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "ApiKeySettings":      "⚙️ API Key Settings",
+    "OllamaVLMCaptioner":  "🎬 Ollama VLM Captioner",
+    "CaptionBatchUnpack":  "📦 Caption Batch Unpack",
+    "ImageBatchUnpack":    "🖼️ Image Batch Unpack",
+    "CaptionDebugPrinter": "📋 Caption Debug Printer",
+    "CaptionSaver":        "💾 Caption Saver",
+    "CaptionLoader":       "📂 Caption Loader",
+}
