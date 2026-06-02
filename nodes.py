@@ -56,8 +56,6 @@ def tensor_to_base64_list(image_tensor: torch.Tensor) -> list:
     return results
 
 
-# ── Ollama context window size ────────────────────────────────────────────────
-
 def get_ollama_context_size(host, model, api_key="") -> int:
     """Ask Ollama how large the context window is for this model."""
     try:
@@ -65,19 +63,53 @@ def get_ollama_context_size(host, model, api_key="") -> int:
         headers = {"Content-Type": "application/json"}
         if api_key.strip():
             headers["Authorization"] = f"Bearer {api_key.strip()}"
+        
         resp = requests.post(url, headers=headers, json={"name": model}, timeout=10)
         resp.raise_for_status()
-        # num_ctx lives under model_info or parameters depending on Ollama version
         info = resp.json()
+        
+        # debug — print full response so we can see the real structure
+        print(f"[VLM Captioner] /api/show response keys: {list(info.keys())}")
+        
+        # Ollama versions differ in where they put context length — check all locations
         ctx = (
-            info.get("model_info", {}).get("llama.context_length")
-            or info.get("parameters", {}).get("num_ctx")
-            or 4096
+            info.get("model_info", {}).get("llama.context_length")        # newer Ollama
+            or info.get("model_info", {}).get("qwen2.context_length")     # qwen models
+            or info.get("model_info", {}).get("gemma2.context_length")    # gemma models
+            or info.get("model_info", {}).get("context_length")           # generic
+            or _parse_num_ctx_from_parameters(info.get("parameters", "")) # old Ollama string format
+            or info.get("details", {}).get("context_length")              # some versions
         )
-        return int(ctx)
-    except Exception:
-        return 4096   # safe fallback
+        
+        if ctx:
+            print(f"[VLM Captioner] context window: {ctx}")
+            return int(ctx)
+        else:
+            print(f"[VLM Captioner] could not find context length in response, using 4096")
+            print(f"[VLM Captioner] full response: {info}")
+            return 4096
 
+    except Exception as e:
+        print(f"[VLM Captioner] get_ollama_context_size failed: {e}, using 4096")
+        return 4096
+
+
+def _parse_num_ctx_from_parameters(parameters) -> int:
+    """
+    In older Ollama versions, parameters is a raw string like:
+    'num_ctx                        8192\nstop                           "<|im_end|>"'
+    """
+    if not isinstance(parameters, str):
+        return 0
+    for line in parameters.splitlines():
+        if "num_ctx" in line:
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    return int(parts[-1])
+                except ValueError:
+                    pass
+    return 0
 
 # ── rough token estimator (no tiktoken needed) ────────────────────────────────
 
