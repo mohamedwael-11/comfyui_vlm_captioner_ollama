@@ -56,25 +56,131 @@ def tensor_to_base64_list(image_tensor: torch.Tensor) -> list:
     return results
 
 
-# ── Ollama /api/chat call ─────────────────────────────────────────────────────
+# ── Ollama context window size ────────────────────────────────────────────────
 
-def call_ollama(
-    host, model, system_prompt, user_prompt, image_b64,
-    api_key="", timeout=120, max_retries=3,
-    fallback="a cinematic scene, detailed, high quality",
-) -> str:
+def get_ollama_context_size(host, model, api_key="") -> int:
+    """Ask Ollama how large the context window is for this model."""
+    try:
+        url     = f"{host.rstrip('/')}/api/show"
+        headers = {"Content-Type": "application/json"}
+        if api_key.strip():
+            headers["Authorization"] = f"Bearer {api_key.strip()}"
+        resp = requests.post(url, headers=headers, json={"name": model}, timeout=10)
+        resp.raise_for_status()
+        # num_ctx lives under model_info or parameters depending on Ollama version
+        info = resp.json()
+        ctx = (
+            info.get("model_info", {}).get("llama.context_length")
+            or info.get("parameters", {}).get("num_ctx")
+            or 4096
+        )
+        return int(ctx)
+    except Exception:
+        return 4096   # safe fallback
+
+
+# ── rough token estimator (no tiktoken needed) ────────────────────────────────
+
+def _estimate_tokens(messages: list) -> int:
+    """Very rough estimate: ~4 chars per token for text, ~1000 tokens per image."""
+    total = 0
+    for m in messages:
+        content = m.get("content", "")
+        if isinstance(content, str):
+            total += len(content) // 4
+        total += len(m.get("images", [])) * 1000
+    return total
+
+
+# ── compress oldest chunk of history into a summary ───────────────────────────
+
+def _compress_history(
+    host, model, api_key, history: list, chunk_size: int, timeout: int
+) -> list:
+    """
+    Take the oldest `chunk_size` assistant captions from history,
+    send them to the model asking for a compressed character/scene
+    reference sheet, and replace them with a single summary message.
+    """
+    # collect the oldest chunk_size user+assistant pairs (skip system message at index 0)
+    non_system = [m for m in history if m["role"] != "system"]
+    to_compress = non_system[:chunk_size * 2]   # each turn = 1 user + 1 assistant
+
+    captions_text = "\n".join(
+        m["content"] for m in to_compress if m["role"] == "assistant"
+    )
+
     url     = f"{host.rstrip('/')}/api/chat"
     headers = {"Content-Type": "application/json"}
     if api_key.strip():
         headers["Authorization"] = f"Bearer {api_key.strip()}"
 
-    messages = []
-    if system_prompt.strip():
-        messages.append({"role": "system", "content": system_prompt.strip()})
-    messages.append({"role": "user", "content": user_prompt.strip(), "images": [image_b64]})
+    compress_messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are a summarization assistant. "
+                "Summarize the following video frame captions into a concise "
+                "character and scene reference sheet. "
+                "Keep character names, outfit details, art style, and any "
+                "recurring scene elements. Output only the reference sheet, nothing else."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"Captions to compress:\n{captions_text}",
+        },
+    ]
 
-    payload = {"model": model, "messages": messages, "stream": False}
+    summary = ""
+    try:
+        resp = requests.post(
+            url, headers=headers,
+            json={"model": model, "messages": compress_messages, "stream": False},
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        summary = resp.json().get("message", {}).get("content", "").strip()
+    except Exception as e:
+        print(f"[VLM Captioner] compression failed: {e} — keeping history as-is")
+        return history
 
+    print(f"[VLM Captioner] compressed {len(to_compress)} messages into summary")
+
+    # rebuild history: system + summary assistant message + remaining messages
+    system_msgs  = [m for m in history if m["role"] == "system"]
+    kept_msgs    = [m for m in non_system[chunk_size * 2:]]   # messages after compressed chunk
+    summary_msg  = {"role": "assistant", "content": f"[SCENE SUMMARY] {summary}"}
+
+    return system_msgs + [summary_msg] + kept_msgs
+
+
+# ── Ollama /api/chat call ─────────────────────────────────────────────────────
+
+def call_ollama_with_history(
+    host, model, history: list, image_b64: str,
+    user_prompt: str, api_key="", timeout=120, max_retries=3,
+    fallback="a cinematic scene, detailed, high quality",
+) -> str:
+    """
+    Send the full conversation history plus the new frame image.
+    history is mutated in-place: the new user+assistant turn is appended.
+    """
+    url     = f"{host.rstrip('/')}/api/chat"
+    headers = {"Content-Type": "application/json"}
+    if api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    # append the new user turn with the current frame
+    history.append({
+        "role":    "user",
+        "content": user_prompt.strip(),
+        "images":  [image_b64],
+    })
+
+    payload = {"model": model, "messages": history, "stream": False}
+
+    raw = fallback
     for attempt in range(1, max_retries + 1):
         try:
             resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
@@ -83,13 +189,16 @@ def call_ollama(
             raw = raw.replace("\n", ", ").replace("  ", " ").strip()
             raw = re.sub(r"^```[a-z]*,?\s*", "", raw)
             raw = re.sub(r",?\s*```$", "", raw)
-            return raw.strip() or fallback
+            raw = raw.strip() or fallback
+            break
         except requests.RequestException as e:
             print(f"[VLM Captioner] attempt {attempt}/{max_retries} failed: {e}")
             if attempt < max_retries:
                 time.sleep(2 * attempt)
 
-    return fallback
+    # append the assistant reply so history stays complete
+    history.append({"role": "assistant", "content": raw})
+    return raw
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -240,15 +349,50 @@ class OllamaVLMCaptioner:
 
         print(f"[VLM Captioner] captioning {total} frame(s) → {host}  model={model}")
 
+        # get context window size so we know when to compress
+        ctx_limit   = get_ollama_context_size(host, model, key)
+        compress_at = int(ctx_limit * 0.75)   # compress when 75% full
+        print(f"[VLM Captioner] model context window: {ctx_limit} tokens (compress at {compress_at})")
+
+        # build initial history with system prompt
+        history = []
+        if system_prompt.strip():
+            # inject consistency instruction into system prompt
+            consistency_note = (
+                "\n\nYou are captioning frames of a video sequentially. "
+                "Be fully consistent across all frames: always use the same names, "
+                "outfit descriptions, art style terms, and scene vocabulary you "
+                "established in earlier frames. When the scene or character changes, "
+                "acknowledge it naturally while keeping consistent terminology."
+            )
+            history.append({
+                "role":    "system",
+                "content": system_prompt.strip() + consistency_note,
+            })
+
         for idx, b64 in enumerate(frames_b64):
             print(f"  [VLM Captioner] frame {idx + 1}/{total} ...", end="\r", flush=True)
-            caption = call_ollama(
+
+            # check if we need to compress before sending
+            if _estimate_tokens(history) >= compress_at:
+                print(f"\n[VLM Captioner] context near limit — compressing history...")
+                history = _compress_history(
+                    host=host, model=model, api_key=key,
+                    history=history, chunk_size=10,
+                    timeout=timeout_seconds,
+                )
+
+            caption = call_ollama_with_history(
                 host=host, model=model,
-                system_prompt=system_prompt, user_prompt=user_prompt,
-                image_b64=b64, api_key=key,
-                timeout=timeout_seconds, max_retries=max_retries,
+                history=history,
+                image_b64=b64,
+                user_prompt=user_prompt,
+                api_key=key,
+                timeout=timeout_seconds,
+                max_retries=max_retries,
                 fallback=fallback_caption,
             )
+
             if trigger_word.strip():
                 caption = f"{trigger_word.strip()}, {caption}"
             captions.append(caption)
